@@ -1,0 +1,32 @@
+nppcrypt (and this macOS port) is free software released under the
+GNU General Public License, version 2 or (at your option) any later version,
+matching the per-file license headers throughout the source.
+
+    This program is free software; you can redistribute it and/or modify it
+    under the terms of the GNU General Public License as published by the Free
+    Software Foundation; either version 2 of the License, or (at your option)
+    any later version.
+
+    This program is distributed in the hope that it will be useful, but WITHOUT
+    ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+    FOR A PARTICULAR PURPOSE. See the GNU General Public License for more
+    details.
+
+    You should have received a copy of the GNU General Public License along with
+    this program; if not, see <https://www.gnu.org/licenses/>.
+
+Full text: https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt
+
+---------------------------------------------------------------------------
+Bundled third-party libraries (under src/) keep their own licenses:
+
+  * Crypto++ 8.1   — Public Domain compilation / Boost-style component licenses
+                     (https://www.cryptopp.com)
+  * scrypt 1.2.1   — 2-clause BSD (Colin Percival / Tarsnap)
+  * bcrypt 1.3     — public-domain / BSD-style (Solar Designer, Openwall)
+  * keccak         — CC0 / public domain (Keccak team reference code)
+  * tinyxml2       — zlib license (Lee Thomason)
+
+Original Windows plugin: Copyright (C) Jean-Paul Richter
+  https://github.com/jeanpaulrichter/nppcrypt
+Notepad++ : Copyright (C) 2003 Don HO <don.h@free.fr>
