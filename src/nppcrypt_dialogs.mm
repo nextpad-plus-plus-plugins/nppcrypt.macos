@@ -443,3 +443,350 @@ static void cmdPreferences()
     [d run];
     if (d->_ok) saveConfig();
 }
+
+// ─────────────────────────── HMAC auth dialog ───────────────────────────────
+// Port of dlg_auth: a single secure field asking for the HMAC key of an
+// opened nppcrypt file whose header references a non-preset key.
+
+static bool runAuthDialog(nppcrypt::secure_string& out)
+{
+    @autoreleasepool {
+        NSAlert* a = [[NSAlert alloc] init];
+        a.messageText = @"nppcrypt — authentication";
+        a.informativeText = @"This file is HMAC-protected. Enter the HMAC key:";
+        NSSecureTextField* f = [[NSSecureTextField alloc]
+            initWithFrame:NSMakeRect(0, 0, 260, 24)];
+        a.accessoryView = f;
+        [a addButtonWithTitle:@"OK"];
+        [a addButtonWithTitle:@"Cancel"];
+        [a.window setInitialFirstResponder:f];
+        if ([a runModal] != NSAlertFirstButtonReturn) return false;
+        const char* s = f.stringValue.UTF8String;
+        out.assign(s ? s : "");
+        return !out.empty();
+    }
+}
+
+// ────────────────────────────── hash dialog ─────────────────────────────────
+// Port of dlg_hash: algorithm (+digest length) + output encoding + optional
+// key (preset or custom); hashes the SELECTION; OK replaces the selection,
+// "To Clipboard" copies instead.
+
+@interface NppcryptHashDialog : NSObject
+{
+@public
+    NSWindow*          _win;
+    NSPopUpButton*     _algo;
+    NSPopUpButton*     _digest;
+    NSPopUpButton*     _enc;
+    NSButton*          _useKey;
+    NSButton*          _radioPreset;
+    NSButton*          _radioCustom;
+    NSPopUpButton*     _presets;
+    NSSecureTextField* _customKey;
+    std::vector<Hash>           _algoList;
+    std::vector<unsigned int>   _digestList;
+}
+@end
+
+@implementation NppcryptHashDialog
+
+- (NSTextField*)label:(NSString*)s at:(NSRect)r to:(NSView*)v {
+    NSTextField* t = [NSTextField labelWithString:s];
+    t.frame = r;
+    [v addSubview:t];
+    return t;
+}
+
+- (void)rebuildDigests {
+    Hash h = _algoList[[_algo indexOfSelectedItem]];
+    _digestList.clear();
+    [_digest removeAllItems];
+    for (unsigned int i = 0;; ++i) {
+        size_t d = H::getHashDigestByIndex(h, i);
+        if (!d) break;
+        _digestList.push_back((unsigned int)d);
+        [_digest addItemWithTitle:[NSString stringWithFormat:@"%zu bits", d * 8]];
+    }
+    _digest.enabled = (_digestList.size() > 1);
+    if (!_digestList.empty()) [_digest selectItemAtIndex:0];
+    [self updateKeyControls];
+}
+
+- (void)updateKeyControls {
+    Hash h = _algoList[[_algo indexOfSelectedItem]];
+    bool canKey  = H::checkProperty(h, nppcrypt::KEY_SUPPORT) ||
+                   H::checkProperty(h, nppcrypt::KEY_REQUIRED);
+    bool mustKey = H::checkProperty(h, nppcrypt::KEY_REQUIRED);
+    _useKey.enabled = canKey && !mustKey;
+    if (mustKey) _useKey.state = NSControlStateValueOn;
+    if (!canKey) _useKey.state = NSControlStateValueOff;
+    bool on = (_useKey.state == NSControlStateValueOn);
+    _radioPreset.enabled = on && preferences.getKeyNum() > 0;
+    _radioCustom.enabled = on;
+    _presets.enabled   = on && (_radioPreset.state == NSControlStateValueOn);
+    _customKey.enabled = on && (_radioCustom.state == NSControlStateValueOn);
+}
+
+- (void)algoChanged:(id)s { [self rebuildDigests]; }
+- (void)keyToggled:(id)s  { [self updateKeyControls]; }
+- (void)radioPicked:(id)s {
+    _radioPreset.state = (s == _radioPreset) ? NSControlStateValueOn : NSControlStateValueOff;
+    _radioCustom.state = (s == _radioCustom) ? NSControlStateValueOn : NSControlStateValueOff;
+    [self updateKeyControls];
+}
+
+// Build Options::Hash from the controls (shared by OK / To Clipboard).
+- (bool)fillOptions:(nppcrypt::Options::Hash&)options {
+    options.algorithm     = _algoList[[_algo indexOfSelectedItem]];
+    options.digest_length = _digestList.empty() ? 0 : _digestList[[_digest indexOfSelectedItem]];
+    options.encoding      = (Encoding)[_enc indexOfSelectedItem];
+    options.use_key       = (_useKey.state == NSControlStateValueOn) && _useKey.enabled;
+    if (H::checkProperty(options.algorithm, nppcrypt::KEY_REQUIRED)) options.use_key = true;
+    if (options.use_key) {
+        if (_radioPreset.state == NSControlStateValueOn && preferences.getKeyNum() > 0) {
+            options.key.set(preferences.getKey([_presets indexOfSelectedItem]), 16);
+        } else {
+            const char* s = _customKey.stringValue.UTF8String;
+            if (!s || !*s) { alertError("a key is required for this hash."); return false; }
+            options.key.set(s, strlen(s), Encoding::ascii);
+        }
+    }
+    H::validate(options);
+    return true;
+}
+
+- (void)performHash:(bool)toClipboard {
+    try {
+        const nppcrypt::byte* pdata; size_t data_length;
+        if (!help::scintilla::getSelection(&pdata, &data_length)) {
+            throwInfo(no_text_selected);
+        }
+        nppcrypt::Options::Hash options;
+        if (![self fillOptions:options]) return;
+        std::basic_string<nppcrypt::byte> buffer;
+        nppcrypt::hash(options, buffer, { { pdata, data_length } });
+        if (toClipboard) {
+            @autoreleasepool {
+                NSPasteboard* pb = [NSPasteboard generalPasteboard];
+                [pb clearContents];
+                [pb setString:[[NSString alloc] initWithBytes:buffer.data()
+                                                       length:buffer.size()
+                                                     encoding:NSUTF8StringEncoding] ?: @""
+                      forType:NSPasteboardTypeString];
+            }
+        } else {
+            help::scintilla::replaceSelection(buffer);
+        }
+        options.key.clear();
+        [NSApp stopModal];
+        [_win orderOut:nil];
+    } catch (...) { reportException(); }
+}
+
+- (void)ok:(id)s        { [self performHash:false]; }
+- (void)clipboard:(id)s { [self performHash:true];  }
+- (void)cancel:(id)s    { [NSApp stopModal]; [_win orderOut:nil]; }
+
+- (void)run {
+    @autoreleasepool {
+        const CGFloat W = 440, H = 258;
+        _win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, W, H)
+                                           styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
+                                             backing:NSBackingStoreBuffered defer:NO];
+        _win.title = @"nppcrypt — Hash";
+        _win.releasedWhenClosed = NO;
+        NSView* v = _win.contentView;
+
+        [self label:@"Algorithm:" at:NSMakeRect(20, H - 40, 90, 20) to:v];
+        _algo = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(112, H - 44, 150, 26) pullsDown:NO];
+        _algo.target = self; _algo.action = @selector(algoChanged:);
+        for (int i = 0; i < (int)Hash::COUNT; ++i) {
+            Hash h = (Hash)i;
+            _algoList.push_back(h);
+            NSString* t = NS(H::getString(h));
+            if (H::checkProperty(h, nppcrypt::WEAK)) t = [t stringByAppendingString:@" (weak)"];
+            [_algo addItemWithTitle:t];
+        }
+        [v addSubview:_algo];
+
+        _digest = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(272, H - 44, 148, 26) pullsDown:NO];
+        [v addSubview:_digest];
+
+        [self label:@"Encoding:" at:NSMakeRect(20, H - 76, 90, 20) to:v];
+        _enc = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(112, H - 80, 150, 26) pullsDown:NO];
+        for (int i = 0; i < (int)Encoding::COUNT; ++i)
+            [_enc addItemWithTitle:NS(H::getString((Encoding)i))];
+        [_enc selectItemAtIndex:(NSInteger)Encoding::base16];
+        [v addSubview:_enc];
+
+        _useKey = [NSButton checkboxWithTitle:@"use key (HMAC / keyed hash)"
+                                       target:self action:@selector(keyToggled:)];
+        _useKey.frame = NSMakeRect(20, H - 112, 260, 20);
+        [v addSubview:_useKey];
+
+        _radioPreset = [NSButton radioButtonWithTitle:@"preset:"
+                                               target:self action:@selector(radioPicked:)];
+        _radioPreset.frame = NSMakeRect(36, H - 140, 84, 20);
+        _radioPreset.state = NSControlStateValueOn;
+        [v addSubview:_radioPreset];
+        _presets = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(124, H - 144, 280, 26) pullsDown:NO];
+        for (size_t i = 0; i < preferences.getKeyNum(); ++i)
+            [_presets addItemWithTitle:NS(preferences.getKeyLabel(i))];
+        [v addSubview:_presets];
+
+        _radioCustom = [NSButton radioButtonWithTitle:@"custom:"
+                                               target:self action:@selector(radioPicked:)];
+        _radioCustom.frame = NSMakeRect(36, H - 170, 84, 20);
+        [v addSubview:_radioCustom];
+        _customKey = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(124, H - 172, 280, 24)];
+        [v addSubview:_customKey];
+
+        NSButton* ok = [NSButton buttonWithTitle:@"OK" target:self action:@selector(ok:)];
+        ok.frame = NSMakeRect(W - 100, 12, 84, 30); ok.keyEquivalent = @"\r"; [v addSubview:ok];
+        NSButton* clip = [NSButton buttonWithTitle:@"To Clipboard" target:self action:@selector(clipboard:)];
+        clip.frame = NSMakeRect(W - 226, 12, 120, 30); [v addSubview:clip];
+        NSButton* cancel = [NSButton buttonWithTitle:@"Cancel" target:self action:@selector(cancel:)];
+        cancel.frame = NSMakeRect(W - 316, 12, 84, 30); cancel.keyEquivalent = @"\033"; [v addSubview:cancel];
+
+        [_algo selectItemAtIndex:(NSInteger)Hash::md5];
+        [self rebuildDigests];
+
+        [_win center];
+        [NSApp runModalForWindow:_win];
+        [_win orderOut:nil];
+    }
+}
+@end
+
+static void cmdHash()
+{
+    try {
+        const nppcrypt::byte* pdata; size_t data_length;
+        if (!help::scintilla::getSelection(&pdata, &data_length)) {
+            throwInfo(no_text_selected);
+        }
+        NppcryptHashDialog* d = [[NppcryptHashDialog alloc] init];
+        [d run];
+    } catch (...) { reportException(); }
+}
+
+// ───────────────────────────── convert dialog ───────────────────────────────
+// Port of dlg_convert: re-encode the SELECTION between ascii/base16/base32/
+// base64 with the linebreak/eol/case options.
+
+@interface NppcryptConvertDialog : NSObject
+{
+@public
+    NSWindow*      _win;
+    NSPopUpButton* _from;
+    NSPopUpButton* _to;
+    NSButton*      _uppercase;
+    NSButton*      _linebreaks;
+    NSTextField*   _lineLen;
+    NSPopUpButton* _eol;
+}
+@end
+
+@implementation NppcryptConvertDialog
+
+- (NSTextField*)label:(NSString*)s at:(NSRect)r to:(NSView*)v {
+    NSTextField* t = [NSTextField labelWithString:s];
+    t.frame = r;
+    [v addSubview:t];
+    return t;
+}
+
+- (void)ok:(id)s {
+    try {
+        const nppcrypt::byte* pdata; size_t data_length;
+        if (!help::scintilla::getSelection(&pdata, &data_length)) {
+            throwInfo(no_text_selected);
+        }
+        nppcrypt::Options::Convert options;
+        options.from       = (Encoding)[_from indexOfSelectedItem];
+        options.to         = (Encoding)[_to indexOfSelectedItem];
+        options.uppercase  = (_uppercase.state == NSControlStateValueOn);
+        options.linebreaks = (_linebreaks.state == NSControlStateValueOn);
+        options.eol        = (nppcrypt::EOL)[_eol indexOfSelectedItem];
+        long ll = _lineLen.integerValue;
+        if (ll < 1) ll = 1;
+        if (ll > NPPC_MAX_LINE_LENGTH) ll = NPPC_MAX_LINE_LENGTH;
+        options.linelength = (size_t)ll;
+        H::validate(options);
+
+        std::basic_string<nppcrypt::byte> buffer;
+        nppcrypt::convert(pdata, data_length, buffer, options,
+                          preferences.getBase32Alphabet(), preferences.getBase64Alphabet());
+        help::scintilla::replaceSelection(buffer);
+        [NSApp stopModal];
+        [_win orderOut:nil];
+    } catch (...) { reportException(); }
+}
+- (void)cancel:(id)s { [NSApp stopModal]; [_win orderOut:nil]; }
+
+- (void)run {
+    @autoreleasepool {
+        const CGFloat W = 420, H = 212;
+        _win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, W, H)
+                                           styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
+                                             backing:NSBackingStoreBuffered defer:NO];
+        _win.title = @"nppcrypt — Convert";
+        _win.releasedWhenClosed = NO;
+        NSView* v = _win.contentView;
+
+        [self label:@"From:" at:NSMakeRect(20, H - 40, 50, 20) to:v];
+        _from = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(72, H - 44, 130, 26) pullsDown:NO];
+        [self label:@"To:" at:NSMakeRect(216, H - 40, 34, 20) to:v];
+        _to = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(252, H - 44, 130, 26) pullsDown:NO];
+        for (int i = 0; i < (int)Encoding::COUNT; ++i) {
+            [_from addItemWithTitle:NS(H::getString((Encoding)i))];
+            [_to   addItemWithTitle:NS(H::getString((Encoding)i))];
+        }
+        [_from selectItemAtIndex:(NSInteger)Encoding::ascii];
+        [_to   selectItemAtIndex:(NSInteger)Encoding::base64];
+        [v addSubview:_from];
+        [v addSubview:_to];
+
+        _uppercase = [NSButton checkboxWithTitle:@"uppercase (base16/base32)" target:nil action:nil];
+        _uppercase.frame = NSMakeRect(20, H - 76, 240, 20);
+        _uppercase.state = NSControlStateValueOn;
+        [v addSubview:_uppercase];
+
+        _linebreaks = [NSButton checkboxWithTitle:@"linebreaks every" target:nil action:nil];
+        _linebreaks.frame = NSMakeRect(20, H - 104, 150, 20);
+        _linebreaks.state = NSControlStateValueOn;
+        [v addSubview:_linebreaks];
+        _lineLen = [[NSTextField alloc] initWithFrame:NSMakeRect(172, H - 106, 60, 22)];
+        _lineLen.integerValue = 64;
+        [v addSubview:_lineLen];
+        [self label:@"chars, EOL:" at:NSMakeRect(240, H - 104, 80, 20) to:v];
+        _eol = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(318, H - 108, 84, 26) pullsDown:NO];
+        for (int i = 0; i < (int)nppcrypt::EOL::COUNT; ++i)
+            [_eol addItemWithTitle:NS(H::getString((nppcrypt::EOL)i))];
+        [_eol selectItemAtIndex:(NSInteger)nppcrypt::EOL::unix];
+        [v addSubview:_eol];
+
+        NSButton* ok = [NSButton buttonWithTitle:@"OK" target:self action:@selector(ok:)];
+        ok.frame = NSMakeRect(W - 100, 12, 84, 30); ok.keyEquivalent = @"\r"; [v addSubview:ok];
+        NSButton* cancel = [NSButton buttonWithTitle:@"Cancel" target:self action:@selector(cancel:)];
+        cancel.frame = NSMakeRect(W - 196, 12, 84, 30); cancel.keyEquivalent = @"\033"; [v addSubview:cancel];
+
+        [_win center];
+        [NSApp runModalForWindow:_win];
+        [_win orderOut:nil];
+    }
+}
+@end
+
+static void cmdConvert()
+{
+    try {
+        const nppcrypt::byte* pdata; size_t data_length;
+        if (!help::scintilla::getSelection(&pdata, &data_length)) {
+            throwInfo(no_text_selected);
+        }
+        NppcryptConvertDialog* d = [[NppcryptConvertDialog alloc] init];
+        [d run];
+    } catch (...) { reportException(); }
+}

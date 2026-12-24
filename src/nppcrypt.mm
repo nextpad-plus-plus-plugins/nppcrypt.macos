@@ -58,6 +58,8 @@ static CurrentOptions   current;                 // live options (default-constr
 // forward declarations of command callbacks
 static void cmdEncrypt();
 static void cmdDecrypt();
+static void cmdHash();
+static void cmdConvert();
 static void cmdEncryptFile();
 static void cmdDecryptFile();
 static void cmdPreferences();
@@ -66,6 +68,55 @@ static void cmdAbout();
 // forward declaration of the crypt-options dialog (returns YES on OK)
 static bool runCryptDialog(bool decrypt, CryptInfo* crypt, nppcrypt::UserData* iv,
                            NSString* titleFile, bool headerWasFound);
+// HMAC-key prompt (port of dlg_auth); returns YES on OK with the entered key.
+static bool runAuthDialog(nppcrypt::secure_string& out);
+
+// ───────────── nppcrypt-FILES state (decrypt-on-open / encrypt-on-save) ──────
+// Mirrors the Windows crypt_files map + NppCryptFileSave state machine. The
+// four notifications driving it (FILEOPENED, FILEBEFORESAVE, FILESAVED,
+// FILEBEFORECLOSE as emitted per buffer) make the whole feature SELF-GATING:
+// public hosts <= 1.1.4 emit neither NPPN_FILEOPENED nor NPPN_FILEBEFORESAVE,
+// so there the handlers stay dormant and the manual commands remain the only
+// surface — no risk of a plaintext save, because nothing ever decrypts the
+// tab in place. On hosts >= 1.1.5 the flows light up unchanged.
+enum class NppCryptFileSave { DEFAULT, NO_ENCRYPTION, OLD_ENCRYPTION };
+typedef std::map<std::string, CryptInfo> cryptfilemap;   // UTF-8 path → options
+static cryptfilemap        crypt_files;
+static NppCryptFileSave    crypt_file_cursave = NppCryptFileSave::DEFAULT;
+static intptr_t            last_known_first_line = 0;
+static intptr_t            last_known_pos = 0;
+static intptr_t            last_known_anchor = 0;
+
+// Resolve a notification bufferID to (path, filename, lower-case extension
+// without dot). Returns false for untitled buffers / stale ids.
+static bool bufferPathParts(uintptr_t bufid, std::string& path,
+                            std::string& filename, std::string& extLower)
+{
+    char buf[4096] = {0};
+    intptr_t n = nppData._sendMessage(nppData._nppHandle, NPPM_GETFULLPATHFROMBUFFERID,
+                                      bufid, (intptr_t)buf);
+    if (n <= 0 || !buf[0]) return false;
+    path = buf;
+    size_t slash = path.find_last_of('/');
+    filename = (slash == std::string::npos) ? path : path.substr(slash + 1);
+    size_t dot = filename.find_last_of('.');
+    extLower = (dot == std::string::npos || dot + 1 >= filename.size())
+                   ? std::string() : filename.substr(dot + 1);
+    for (char& c : extLower) c = (char)tolower((unsigned char)c);
+    return true;
+}
+
+// Does this buffer carry the configured nppcrypt extension (default "nppcrypt")?
+static bool isCryptFileExt(const std::string& extLower)
+{
+    if (!preferences.files.enable || extLower.empty()) return false;
+    std::string prefExt;
+    help::windows::wchar_to_utf8(preferences.files.extension.c_str(),
+                                 (int)preferences.files.extension.size(), prefExt);
+    if (!prefExt.empty() && prefExt[0] == '.') prefExt.erase(0, 1);
+    for (char& c : prefExt) c = (char)tolower((unsigned char)c);
+    return !prefExt.empty() && prefExt == extLower;
+}
 
 // ───────────────────────────── small helpers ────────────────────────────────
 
@@ -154,12 +205,13 @@ extern "C" NPP_EXPORT void setInfo(NppData notepadPlusData)
     };
     set(0, "Encrypt",      cmdEncrypt);
     set(1, "Decrypt",      cmdDecrypt);
-    set(2, "Encrypt File", cmdEncryptFile);
-    set(3, "Decrypt File", cmdDecryptFile);
+    set(2, "Hash",         cmdHash);
+    set(3, "Convert",      cmdConvert);
     set(4, "---",          nullptr);
-    set(5, "Preferences",  cmdPreferences);
-    set(6, "---",          nullptr);
-    set(7, "About",        cmdAbout);
+    set(5, "Encrypt File", cmdEncryptFile);
+    set(6, "Decrypt File", cmdDecryptFile);
+    set(7, "Preferences",  cmdPreferences);
+    set(8, "About",        cmdAbout);
 
     loadConfig();
 }
@@ -177,8 +229,191 @@ extern "C" NPP_EXPORT intptr_t messageProc(uint32_t, uintptr_t, intptr_t) { retu
 extern "C" NPP_EXPORT void beNotified(SCNotification* notifyCode)
 {
     if (!notifyCode) return;
-    if (notifyCode->nmhdr.code == NPPN_SHUTDOWN) {
+    switch (notifyCode->nmhdr.code) {
+
+    case NPPN_SHUTDOWN:
         saveConfig();
+        break;
+
+    // ── decrypt-on-open for *.nppcrypt files (port of the Windows flow) ──
+    case NPPN_FILEOPENED:
+    {
+        try {
+            std::string path, filename, ext;
+            if (!bufferPathParts(notifyCode->nmhdr.idFrom, path, filename, ext)) break;
+            if (!isCryptFileExt(ext)) break;
+
+            nppData._sendMessage(nppData._nppHandle, NPPM_SWITCHTOFILE, 0, (intptr_t)path.c_str());
+            uintptr_t sci = help::scintilla::getCurrent();
+
+            intptr_t data_length = nppData._sendMessage(sci, SCI_GETLENGTH, 0, 0);
+            if (data_length <= 0) { throwInfo(file_empty); }
+            const nppcrypt::byte* pData =
+                (const nppcrypt::byte*)nppData._sendMessage(sci, SCI_GETCHARACTERPOINTER, 0, 0);
+            if (!pData) { throwError(no_scintilla_pointer); }
+
+            CryptInfo          crypt;
+            nppcrypt::InitData initdata;
+            CryptHeaderReader  header(crypt.hmac);
+            if (!header.parse(crypt.options, initdata, pData, (size_t)data_length)) {
+                throwInvalid(missing_header);
+            }
+
+            if (crypt.hmac.enable) {
+                if (crypt.hmac.keypreset_id < 0) {
+                    nppcrypt::secure_string key;
+                    if (!runAuthDialog(key)) break;
+                    crypt.hmac.hash.key.set(key.c_str(), key.size(), nppcrypt::Encoding::ascii);
+                    if (!header.checkHMAC()) { throwInfo(hmac_auth_failed); }
+                } else {
+                    if (crypt.hmac.keypreset_id >= (int)preferences.getKeyNum()) {
+                        throwInvalid(invalid_keypreset_id);
+                    }
+                    crypt.hmac.hash.key.set(preferences.getKey(crypt.hmac.keypreset_id), 16);
+                    if (!header.checkHMAC()) { throwInfo(hmac_auth_failed); }
+                }
+            }
+
+            @autoreleasepool {
+                if (runCryptDialog(true, &crypt, &initdata.iv, NS(filename.c_str()), false)) {
+                    std::basic_string<nppcrypt::byte> buffer;
+                    nppcrypt::decrypt(header.getEncrypted(), header.getEncryptedLength(),
+                                      buffer, crypt.options, crypt.password, initdata);
+                    nppData._sendMessage(sci, SCI_CLEARALL, 0, 0);
+                    nppData._sendMessage(sci, SCI_APPENDTEXT, buffer.size(), (intptr_t)buffer.data());
+                    nppData._sendMessage(sci, SCI_GOTOPOS, 0, 0);
+                    nppData._sendMessage(sci, SCI_EMPTYUNDOBUFFER, 0, 0);
+                    nppData._sendMessage(sci, SCI_SETSAVEPOINT, 0, 0);
+                    crypt_files[path] = crypt;
+                }
+            }
+        }
+        catch (ExcInfo& exc) { if (exc.getID() != ExcInfo::ID::file_empty) alertInfo(exc.what(), exc.getURLCaption(), exc.getURL()); }
+        catch (...)          { reportException(); }
+        break;
+    }
+
+    // ── re-encrypt the buffer right before the host writes it to disk ──
+    case NPPN_FILEBEFORESAVE:
+    {
+        try {
+            std::string path, filename, ext;
+            if (!bufferPathParts(notifyCode->nmhdr.idFrom, path, filename, ext)) break;
+            if (!isCryptFileExt(ext)) break;
+
+            cryptfilemap::iterator fiter = crypt_files.find(path);
+            bool old_encryption_available = (fiter != crypt_files.end());
+            CryptInfo& crypt = old_encryption_available ? fiter->second : current.crypt;
+
+            nppData._sendMessage(nppData._nppHandle, NPPM_SWITCHTOFILE, 0, (intptr_t)path.c_str());
+            uintptr_t sci = help::scintilla::getCurrent();
+
+            last_known_first_line = nppData._sendMessage(sci, SCI_GETFIRSTVISIBLELINE, 0, 0);
+            last_known_pos        = nppData._sendMessage(sci, SCI_GETCURRENTPOS, 0, 0);
+            last_known_anchor     = nppData._sendMessage(sci, SCI_GETANCHOR, 0, 0);
+
+            intptr_t data_length = nppData._sendMessage(sci, SCI_GETLENGTH, 0, 0);
+            if (data_length <= 0) { throwInfo(file_empty); }
+            const nppcrypt::byte* pData =
+                (const nppcrypt::byte*)nppData._sendMessage(sci, SCI_GETCHARACTERPOINTER, 0, 0);
+            if (!pData) { throwError(no_scintilla_pointer); }
+
+            nppcrypt::InitData initdata;
+            CryptHeaderWriter  header(crypt.hmac);
+            std::basic_string<nppcrypt::byte> buffer;
+            bool autoencrypt = false;
+            crypt_file_cursave = NppCryptFileSave::DEFAULT;
+
+            if (old_encryption_available) {
+                if (preferences.files.askonsave) {
+                    @autoreleasepool {
+                        NSString* shortName = (filename.size() > 32)
+                            ? [NS(filename.substr(0, 32).c_str()) stringByAppendingString:@"…"]
+                            : NS(filename.c_str());
+                        NSAlert* a = [[NSAlert alloc] init];
+                        a.messageText = @"nppcrypt";
+                        a.informativeText = [NSString stringWithFormat:
+                            @"Change encryption of %@?", shortName];
+                        [a addButtonWithTitle:@"Yes"];
+                        [a addButtonWithTitle:@"No"];
+                        if ([a runModal] != NSAlertFirstButtonReturn) autoencrypt = true;
+                    }
+                } else {
+                    autoencrypt = true;
+                }
+            }
+            if (!autoencrypt) {
+                bool ok;
+                @autoreleasepool {
+                    ok = runCryptDialog(false, &crypt, &initdata.iv, NS(filename.c_str()), false);
+                }
+                if (!ok) {
+                    if (old_encryption_available) {
+                        crypt = fiter->second;
+                        crypt_file_cursave = NppCryptFileSave::OLD_ENCRYPTION;
+                    } else {
+                        crypt_file_cursave = NppCryptFileSave::NO_ENCRYPTION;
+                        break;   // saved WITHOUT encryption; FILESAVED alerts
+                    }
+                }
+            }
+
+            nppcrypt::encrypt(pData, (size_t)data_length, buffer, crypt.options,
+                              crypt.password, initdata);
+            header.create(crypt.options, initdata, &buffer[0], buffer.size());
+            if (!old_encryption_available) crypt_files[path] = crypt;
+
+            nppData._sendMessage(sci, SCI_BEGINUNDOACTION, 0, 0);
+            nppData._sendMessage(sci, SCI_CLEARALL, 0, 0);
+            nppData._sendMessage(sci, SCI_APPENDTEXT, header.size(), (intptr_t)header.c_str());
+            nppData._sendMessage(sci, SCI_APPENDTEXT, buffer.size(), (intptr_t)buffer.data());
+            nppData._sendMessage(sci, SCI_ENDUNDOACTION, 0, 0);
+        }
+        catch (ExcInfo& exc) { if (exc.getID() != ExcInfo::ID::file_empty) alertInfo(exc.what(), exc.getURLCaption(), exc.getURL()); }
+        catch (...)          { reportException(); }
+        break;
+    }
+
+    // ── after the write: restore the plaintext view (single undo) ──
+    case NPPN_FILESAVED:
+    {
+        try {
+            std::string path, filename, ext;
+            if (!bufferPathParts(notifyCode->nmhdr.idFrom, path, filename, ext)) break;
+            if (!isCryptFileExt(ext)) break;
+
+            if (crypt_file_cursave != NppCryptFileSave::NO_ENCRYPTION) {
+                uintptr_t sci = help::scintilla::getCurrent();
+                nppData._sendMessage(sci, SCI_UNDO, 0, 0);
+                nppData._sendMessage(sci, SCI_SETANCHOR, (uintptr_t)last_known_anchor, 0);
+                nppData._sendMessage(sci, SCI_SETCURRENTPOS, (uintptr_t)last_known_pos, 0);
+                nppData._sendMessage(sci, SCI_SETFIRSTVISIBLELINE, (uintptr_t)last_known_first_line, 0);
+                nppData._sendMessage(sci, SCI_EMPTYUNDOBUFFER, 0, 0);
+                nppData._sendMessage(sci, SCI_SETSAVEPOINT, 0, 0);
+            }
+            if (crypt_file_cursave == NppCryptFileSave::OLD_ENCRYPTION) {
+                alertInfo("The file was saved using the old encryption!");
+            } else if (crypt_file_cursave == NppCryptFileSave::NO_ENCRYPTION) {
+                alertError("The file was saved without encryption!");
+            }
+            crypt_file_cursave = NppCryptFileSave::DEFAULT;
+        }
+        catch (...) { reportException(); }
+        break;
+    }
+
+    case NPPN_FILEBEFORECLOSE:
+    {
+        std::string path, filename, ext;
+        if (bufferPathParts(notifyCode->nmhdr.idFrom, path, filename, ext) &&
+            isCryptFileExt(ext)) {
+            crypt_files.erase(path);
+        }
+        break;
+    }
+
+    default:
+        break;
     }
 }
 
